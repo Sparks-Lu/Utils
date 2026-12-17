@@ -10,6 +10,10 @@ missing from the archive are downloaded over HTTP(S) by default; pass
 --no-fetch-images for a fully offline conversion. SVG images (including inline
 <svg> elements) are converted to PNG with CairoSVG.
 
+Typography: Chinese text uses 宋体 (SimSun), Latin text and numbers use
+Times New Roman, and code/preformatted text uses Consolas. Web page
+font-family declarations are ignored.
+
 Install:
     pip install python-docx beautifulsoup4
     pip install pillow cairosvg   # optional: extra raster formats and SVG
@@ -77,6 +81,17 @@ except Exception:  # CairoSVG (and its native cairo library) is optional
     cairosvg = None
 
 MHTML_SUFFIXES = {".mhtml", ".mht"}
+
+# Document typography: Chinese text in 宋体, Latin text in Times New Roman.
+_DEFAULT_CJK_FONT = "宋体"
+_DEFAULT_LATIN_FONT = "Times New Roman"
+_MONOSPACE_FONT = "Consolas"
+_THEME_FONT_ATTRS = (
+    "w:asciiTheme",
+    "w:hAnsiTheme",
+    "w:eastAsiaTheme",
+    "w:cstheme",
+)
 
 _FETCH_TIMEOUT = 10.0
 _FETCH_MAX_BYTES = 25 * 1024 * 1024
@@ -276,16 +291,6 @@ _CSS_NAMED_COLORS = {
     "skyblue": "87CEEB",
     "slategray": "708090",
     "slategrey": "708090",
-}
-
-_CSS_GENERIC_FONTS = {
-    "serif": "Times New Roman",
-    "sans-serif": "Arial",
-    "monospace": "Consolas",
-    "cursive": "Comic Sans MS",
-    "fantasy": "Impact",
-    "system-ui": "Calibri",
-    "ui-monospace": "Consolas",
 }
 
 # HTML <font size="1..7"> mapped to CSS pixels.
@@ -1118,15 +1123,6 @@ def _css_font_size_pt(value: str | None, parent_pt: float | None) -> float | Non
     return max(4.0, min(96.0, size))
 
 
-def _css_font_family(value: str | None) -> str | None:
-    if not value:
-        return None
-    first = _split_top_level(value, ",")[0].strip().strip("\"'").strip()
-    if not first:
-        return None
-    return _CSS_GENERIC_FONTS.get(first.lower(), first)
-
-
 def _alignment_value(value: str | None) -> str | None:
     if not value:
         return None
@@ -1161,7 +1157,7 @@ class InlineStyle:
     color: str | None = None
     background: str | None = None
     font_size_pt: float | None = None
-    font_family: str | None = None
+    monospace: bool = False
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1181,22 @@ class FlowScope:
     container: Any
     hook: ListMarkerHook | None = None
     current: Any = None
+
+
+def _set_rfonts(
+    r_fonts: Any,
+    latin: str = _DEFAULT_LATIN_FONT,
+    east_asia: str = _DEFAULT_CJK_FONT,
+) -> None:
+    """Set explicit fonts on a w:rFonts element, removing theme references."""
+    for attr in _THEME_FONT_ATTRS:
+        key = qn(attr)
+        if key in r_fonts.attrib:
+            del r_fonts.attrib[key]
+    r_fonts.set(qn("w:ascii"), latin)
+    r_fonts.set(qn("w:hAnsi"), latin)
+    r_fonts.set(qn("w:eastAsia"), east_asia)
+    r_fonts.set(qn("w:cs"), latin)
 
 
 def _paragraph_has_content(p_el: Any) -> bool:
@@ -1365,6 +1377,7 @@ class DocxRenderer:
         self._next_num_id = 1
         self._next_abstract_id = 0
         self._abstract_ids: dict[tuple[str, int], int] = {}
+        self._setup_default_fonts()
         self._setup_numbering()
         self._setup_page()
         self._max_width_emu = self._content_width_emu
@@ -1393,6 +1406,27 @@ class DocxRenderer:
         section.left_margin = Cm(2.0)
         section.right_margin = Cm(2.0)
         self._content_width_emu = int(width - section.left_margin - section.right_margin)
+
+    def _setup_default_fonts(self) -> None:
+        """Make 宋体 / Times New Roman the document-wide defaults."""
+        styles_el = self.doc.styles.element
+        doc_defaults = styles_el.find(qn("w:docDefaults"))
+        if doc_defaults is not None:
+            for r_fonts in doc_defaults.iter(qn("w:rFonts")):
+                _set_rfonts(r_fonts)
+
+        try:
+            normal = self.doc.styles["Normal"]
+            normal_fonts = normal.element.get_or_add_rPr().get_or_add_rFonts()
+            _set_rfonts(normal_fonts)
+        except Exception:
+            pass
+
+        # Built-in Heading/Title/etc. styles reference theme fonts; replace
+        # those references so Word never falls back to Calibri/Cambria.
+        for r_fonts in styles_el.iter(qn("w:rFonts")):
+            if any(qn(attr) in r_fonts.attrib for attr in _THEME_FONT_ATTRS):
+                _set_rfonts(r_fonts)
 
     def _setup_numbering(self) -> None:
         try:
@@ -2057,14 +2091,14 @@ class DocxRenderer:
         elif tag in ("code", "kbd", "samp", "tt"):
             style = replace(
                 style,
-                font_family="Consolas",
+                monospace=True,
                 font_size_pt=style.font_size_pt if style.font_size_pt is not None else 10.0,
                 background=style.background or _CODE_BACKGROUND,
             )
         elif tag == "pre":
             style = replace(
                 style,
-                font_family="Consolas",
+                monospace=True,
                 font_size_pt=style.font_size_pt if style.font_size_pt is not None else 9.5,
             )
 
@@ -2135,12 +2169,9 @@ class DocxRenderer:
             if size is not None:
                 style = replace(style, font_size_pt=size)
 
-        font_family_value = declarations.get("font-family")
-        if font_family_value is not None:
-            family = _css_font_family(font_family_value)
-            if family:
-                style = replace(style, font_family=family)
-
+        # Web font-family declarations are intentionally ignored: the output
+        # always uses 宋体 for Chinese and Times New Roman for Latin text
+        # (Consolas for code/preformatted runs).
         return style
 
     def _context_for_block(
@@ -2231,13 +2262,12 @@ class DocxRenderer:
             run.underline = True
         if style.strike:
             run.font.strike = True
-        if style.font_family:
-            run.font.name = style.font_family
-            r_pr = run._r.get_or_add_rPr()
-            r_fonts = r_pr.rFonts
-            if r_fonts is not None:
-                r_fonts.set(qn("w:eastAsia"), style.font_family)
-                r_fonts.set(qn("w:cs"), style.font_family)
+        r_fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+        _set_rfonts(
+            r_fonts,
+            latin=_MONOSPACE_FONT if style.monospace else _DEFAULT_LATIN_FONT,
+            east_asia=_DEFAULT_CJK_FONT,
+        )
         if style.font_size_pt is not None:
             run.font.size = Pt(style.font_size_pt)
         if style.color:
@@ -3280,10 +3310,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "  pip install python-docx beautifulsoup4\n"
             "  pip install pillow cairosvg   # optional: extra raster formats and SVG\n\n"
             "The output is an editable Word document with headings, paragraphs, "
-            "lists, tables, links and embedded images. Images missing from the "
-            "archive are downloaded over HTTP(S) by default; pass --no-fetch-images "
-            "for an offline conversion. Complex CSS layouts, scripts and forms are "
-            "not reproduced."
+            "lists, tables, links and embedded images. Chinese text uses 宋体, "
+            "Latin text uses Times New Roman, and code uses Consolas. Images "
+            "missing from the archive are downloaded over HTTP(S) by default; "
+            "pass --no-fetch-images for an offline conversion. Complex CSS "
+            "layouts, scripts and forms are not reproduced."
         ),
     )
     parser.add_argument(
@@ -3324,7 +3355,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Do not download images that are missing from the archive",
     )
-    parser.add_argument("--version", action="version", version="mhtml_to_docx 1.1")
+    parser.add_argument("--version", action="version", version="mhtml_to_docx 1.2")
     return parser
 
 
